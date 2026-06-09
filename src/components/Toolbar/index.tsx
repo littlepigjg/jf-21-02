@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import {
   FilePlus,
   Upload,
@@ -9,6 +10,8 @@ import {
   Trash2,
   Gauge,
   Sparkles,
+  Undo2,
+  Redo2,
 } from 'lucide-react';
 import { useEditorStore } from '@/stores/editorStore';
 
@@ -24,7 +27,39 @@ export default function Toolbar() {
     playbackSpeed,
     setPlaybackSpeed,
     clearAll,
+    undo,
+    redo,
+    canUndo,
+    canRedo,
   } = useEditorStore();
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const isMod = e.ctrlKey || e.metaKey;
+      if (!isMod) return;
+
+      const target = e.target as HTMLElement;
+      const isInput =
+        target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.isContentEditable;
+
+      if (e.key === 'z' && !e.shiftKey) {
+        if (!isInput) {
+          e.preventDefault();
+          undo();
+        }
+      } else if ((e.key === 'y') || (e.key === 'z' && e.shiftKey)) {
+        if (!isInput) {
+          e.preventDefault();
+          redo();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [undo, redo]);
 
   const handlePrevFrame = () => {
     const newIndex = currentFrameIndex > 0 ? currentFrameIndex - 1 : frames.length - 1;
@@ -90,6 +125,26 @@ export default function Toolbar() {
         >
           <Trash2 className="w-4 h-4" />
           清空
+        </button>
+
+        <div className="h-6 w-px bg-slate-700 mx-2" />
+
+        <button
+          onClick={undo}
+          disabled={!canUndo}
+          title="撤销 (Ctrl+Z)"
+          className="flex items-center gap-1 p-2 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg transition-colors"
+        >
+          <Undo2 className="w-4 h-4" />
+        </button>
+
+        <button
+          onClick={redo}
+          disabled={!canRedo}
+          title="重做 (Ctrl+Y / Ctrl+Shift+Z)"
+          className="flex items-center gap-1 p-2 bg-slate-700 hover:bg-slate-600 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg transition-colors"
+        >
+          <Redo2 className="w-4 h-4" />
         </button>
       </div>
 

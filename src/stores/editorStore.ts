@@ -1,6 +1,24 @@
 import { create } from 'zustand';
 import type { Frame, Caption, CropConfig, ExportConfig } from '@/types';
-import { generateId, cloneImageData, createBlankImageData } from '@/utils/imageUtils';
+import type { StoreApi } from 'zustand';
+import {
+  HistoryManager,
+  SetFramesCommand,
+  AddFrameCommand,
+  DeleteFrameCommand,
+  DuplicateFrameCommand,
+  MoveFrameCommand,
+  SetFrameDelayCommand,
+  SetAllFrameDelaysCommand,
+  AddCaptionCommand,
+  UpdateCaptionCommand,
+  DeleteCaptionCommand,
+  SetCropCommand,
+  SetExportConfigCommand,
+  ClearAllCommand,
+  type CommandResult,
+  type HistoryStats,
+} from './history';
 
 interface EditorStore {
   frames: Frame[];
@@ -15,6 +33,10 @@ interface EditorStore {
   canvasHeight: number;
   showImportDialog: boolean;
   showExportDialog: boolean;
+
+  canUndo: boolean;
+  canRedo: boolean;
+  historyStats: HistoryStats;
 
   setFrames: (frames: Frame[]) => void;
   setSelectedFrameIndex: (index: number) => void;
@@ -39,6 +61,12 @@ interface EditorStore {
   setExportConfig: (config: Partial<ExportConfig>) => void;
 
   clearAll: () => void;
+
+  undo: () => void;
+  redo: () => void;
+  beginBatch: (label?: string) => void;
+  endBatch: () => void;
+  clearHistory: () => void;
 }
 
 const defaultCrop: CropConfig = {
@@ -59,175 +87,184 @@ const defaultExportConfig: ExportConfig = {
   height: 0,
 };
 
-export const useEditorStore = create<EditorStore>((set, get) => ({
-  frames: [],
-  selectedFrameIndex: -1,
-  captions: [],
-  crop: defaultCrop,
-  exportConfig: defaultExportConfig,
-  isPlaying: false,
-  playbackSpeed: 1,
-  currentFrameIndex: 0,
-  canvasWidth: 640,
-  canvasHeight: 480,
-  showImportDialog: false,
-  showExportDialog: false,
+const initialHistoryStats: HistoryStats = {
+  undoCount: 0,
+  redoCount: 0,
+  totalSizeBytes: 0,
+  totalSizeFormatted: '0 B',
+};
 
-  setFrames: (frames) => {
-    if (frames.length > 0) {
-      const firstFrame = frames[0];
-      const exportCfg = get().exportConfig;
-      set({
-        frames,
-        selectedFrameIndex: 0,
-        currentFrameIndex: 0,
-        canvasWidth: firstFrame.width,
-        canvasHeight: firstFrame.height,
-        crop: {
-          ...get().crop,
-          width: firstFrame.width,
-          height: firstFrame.height,
-        },
-        exportConfig: {
-          ...exportCfg,
-          width: exportCfg.width || firstFrame.width,
-          height: exportCfg.height || firstFrame.height,
-        },
-      });
-    } else {
-      set({ frames, selectedFrameIndex: -1, currentFrameIndex: 0 });
-    }
-  },
+let historyManager: HistoryManager | null = null;
 
-  setSelectedFrameIndex: (index) => set({ selectedFrameIndex: index }),
-  setCurrentFrameIndex: (index) => set({ currentFrameIndex: index }),
-  setIsPlaying: (playing) => set({ isPlaying: playing }),
-  setPlaybackSpeed: (speed) => set({ playbackSpeed: speed }),
-  setShowImportDialog: (show) => set({ showImportDialog: show }),
-  setShowExportDialog: (show) => set({ showExportDialog: show }),
-
-  addFrame: (imageData, afterIndex) => {
-    const state = get();
-    const width = state.canvasWidth;
-    const height = state.canvasHeight;
-    const newFrame: Frame = {
-      id: generateId(),
-      imageData: imageData || createBlankImageData(width, height),
-      delay: 100,
-      width,
-      height,
-      disposalMethod: 2,
-    };
-
-    const newFrames = [...state.frames];
-    if (afterIndex !== undefined && afterIndex >= 0 && afterIndex < newFrames.length) {
-      newFrames.splice(afterIndex + 1, 0, newFrame);
-      set({ frames: newFrames, selectedFrameIndex: afterIndex + 1 });
-    } else {
-      newFrames.push(newFrame);
-      set({ frames: newFrames, selectedFrameIndex: newFrames.length - 1 });
-    }
-  },
-
-  deleteFrame: (index) => {
-    const state = get();
-    if (state.frames.length <= 1) {
-      set({ frames: [], selectedFrameIndex: -1, currentFrameIndex: 0 });
-      return;
-    }
-    const newFrames = state.frames.filter((_, i) => i !== index);
-    const newSelected = index >= newFrames.length ? newFrames.length - 1 : index;
-    set({
-      frames: newFrames,
-      selectedFrameIndex: newSelected,
-      currentFrameIndex: Math.min(state.currentFrameIndex, newFrames.length - 1),
+function getHistoryManager(
+  getState: () => EditorStore,
+  set: StoreApi<EditorStore>['setState']
+): HistoryManager {
+  if (!historyManager) {
+    historyManager = new HistoryManager((result: CommandResult) => {
+      set((state: EditorStore) => ({ ...state, ...result }));
+      setTimeout(() => {
+        set({
+          canUndo: historyManager!.canUndo(),
+          canRedo: historyManager!.canRedo(),
+          historyStats: historyManager!.getStats(),
+        });
+      }, 0);
     });
-  },
+    historyManager.subscribe(() => {
+      set({
+        canUndo: historyManager!.canUndo(),
+        canRedo: historyManager!.canRedo(),
+        historyStats: historyManager!.getStats(),
+      });
+    });
+  }
+  return historyManager;
+}
 
-  duplicateFrame: (index) => {
-    const state = get();
-    const frame = state.frames[index];
-    if (!frame) return;
-
-    const newFrame: Frame = {
-      ...frame,
-      id: generateId(),
-      imageData: cloneImageData(frame.imageData),
+export const useEditorStore = create<EditorStore>((set, get) => {
+  const getStateForHistory = () => {
+    const s = get();
+    return {
+      frames: s.frames,
+      selectedFrameIndex: s.selectedFrameIndex,
+      captions: s.captions,
+      crop: s.crop,
+      exportConfig: s.exportConfig,
+      isPlaying: s.isPlaying,
+      currentFrameIndex: s.currentFrameIndex,
+      canvasWidth: s.canvasWidth,
+      canvasHeight: s.canvasHeight,
     };
+  };
 
-    const newFrames = [...state.frames];
-    newFrames.splice(index + 1, 0, newFrame);
-    set({ frames: newFrames, selectedFrameIndex: index + 1 });
-  },
+  return {
+    frames: [],
+    selectedFrameIndex: -1,
+    captions: [],
+    crop: defaultCrop,
+    exportConfig: defaultExportConfig,
+    isPlaying: false,
+    playbackSpeed: 1,
+    currentFrameIndex: 0,
+    canvasWidth: 640,
+    canvasHeight: 480,
+    showImportDialog: false,
+    showExportDialog: false,
 
-  moveFrame: (fromIndex, toIndex) => {
-    const state = get();
-    if (fromIndex === toIndex) return;
-    const newFrames = [...state.frames];
-    const [removed] = newFrames.splice(fromIndex, 1);
-    newFrames.splice(toIndex, 0, removed);
-    set({ frames: newFrames, selectedFrameIndex: toIndex });
-  },
+    canUndo: false,
+    canRedo: false,
+    historyStats: initialHistoryStats,
 
-  setFrameDelay: (index, delay) => {
-    const state = get();
-    const newFrames = [...state.frames];
-    if (newFrames[index]) {
-      newFrames[index] = { ...newFrames[index], delay: Math.max(10, delay) };
-      set({ frames: newFrames });
-    }
-  },
+    setFrames: (frames) => {
+      const hm = getHistoryManager(get, set);
+      const cmd = new SetFramesCommand(getStateForHistory, frames);
+      hm.execute(cmd);
+    },
 
-  setAllFrameDelays: (delay) => {
-    const state = get();
-    const newFrames = state.frames.map((f) => ({ ...f, delay: Math.max(10, delay) }));
-    set({ frames: newFrames });
-  },
+    setSelectedFrameIndex: (index) => set({ selectedFrameIndex: index }),
+    setCurrentFrameIndex: (index) => set({ currentFrameIndex: index }),
+    setIsPlaying: (playing) => set({ isPlaying: playing }),
+    setPlaybackSpeed: (speed) => set({ playbackSpeed: speed }),
+    setShowImportDialog: (show) => set({ showImportDialog: show }),
+    setShowExportDialog: (show) => set({ showExportDialog: show }),
 
-  addCaption: (caption) => {
-    const state = get();
-    const maxFrames = Math.max(0, state.frames.length - 1);
-    const newCaption: Caption = {
-      id: generateId(),
-      text: caption?.text || '新字幕',
-      frameRange: caption?.frameRange || [0, maxFrames],
-      x: caption?.x ?? state.canvasWidth / 2,
-      y: caption?.y ?? state.canvasHeight - 60,
-      fontSize: caption?.fontSize || 32,
-      fontFamily: caption?.fontFamily || 'Arial, sans-serif',
-      color: caption?.color || '#FFFFFF',
-      strokeColor: caption?.strokeColor || '#000000',
-      strokeWidth: caption?.strokeWidth ?? 2,
-      align: caption?.align || 'center',
-    };
-    set({ captions: [...state.captions, newCaption] });
-  },
+    addFrame: (imageData, afterIndex) => {
+      const hm = getHistoryManager(get, set);
+      const cmd = new AddFrameCommand(getStateForHistory, imageData, afterIndex);
+      hm.execute(cmd);
+    },
 
-  updateCaption: (id, updates) => {
-    const state = get();
-    const newCaptions = state.captions.map((c) =>
-      c.id === id ? { ...c, ...updates } : c
-    );
-    set({ captions: newCaptions });
-  },
+    deleteFrame: (index) => {
+      const hm = getHistoryManager(get, set);
+      const cmd = new DeleteFrameCommand(getStateForHistory, index);
+      hm.execute(cmd);
+    },
 
-  deleteCaption: (id) => {
-    const state = get();
-    set({ captions: state.captions.filter((c) => c.id !== id) });
-  },
+    duplicateFrame: (index) => {
+      const hm = getHistoryManager(get, set);
+      const cmd = new DuplicateFrameCommand(getStateForHistory, index);
+      hm.execute(cmd);
+    },
 
-  setCrop: (crop) => set({ crop: { ...get().crop, ...crop } }),
-  setExportConfig: (config) => set({ exportConfig: { ...get().exportConfig, ...config } }),
+    moveFrame: (fromIndex, toIndex) => {
+      if (fromIndex === toIndex) return;
+      const hm = getHistoryManager(get, set);
+      const cmd = new MoveFrameCommand(getStateForHistory, fromIndex, toIndex);
+      hm.execute(cmd);
+    },
 
-  clearAll: () =>
-    set({
-      frames: [],
-      selectedFrameIndex: -1,
-      captions: [],
-      crop: defaultCrop,
-      isPlaying: false,
-      currentFrameIndex: 0,
-      showImportDialog: false,
-      showExportDialog: false,
-    }),
-}));
+    setFrameDelay: (index, delay) => {
+      const hm = getHistoryManager(get, set);
+      const cmd = new SetFrameDelayCommand(getStateForHistory, index, delay);
+      hm.execute(cmd);
+    },
+
+    setAllFrameDelays: (delay) => {
+      const hm = getHistoryManager(get, set);
+      const cmd = new SetAllFrameDelaysCommand(getStateForHistory, delay);
+      hm.execute(cmd);
+    },
+
+    addCaption: (caption) => {
+      const hm = getHistoryManager(get, set);
+      const cmd = new AddCaptionCommand(getStateForHistory, caption);
+      hm.execute(cmd);
+    },
+
+    updateCaption: (id, updates) => {
+      const hm = getHistoryManager(get, set);
+      const cmd = new UpdateCaptionCommand(getStateForHistory, id, updates);
+      hm.execute(cmd);
+    },
+
+    deleteCaption: (id) => {
+      const hm = getHistoryManager(get, set);
+      const cmd = new DeleteCaptionCommand(getStateForHistory, id);
+      hm.execute(cmd);
+    },
+
+    setCrop: (crop) => {
+      const hm = getHistoryManager(get, set);
+      const cmd = new SetCropCommand(getStateForHistory, crop);
+      hm.execute(cmd);
+    },
+
+    setExportConfig: (config) => {
+      const hm = getHistoryManager(get, set);
+      const cmd = new SetExportConfigCommand(getStateForHistory, config);
+      hm.execute(cmd);
+    },
+
+    clearAll: () => {
+      const hm = getHistoryManager(get, set);
+      const cmd = new ClearAllCommand(getStateForHistory);
+      hm.execute(cmd);
+    },
+
+    undo: () => {
+      const hm = getHistoryManager(get, set);
+      hm.undo();
+    },
+
+    redo: () => {
+      const hm = getHistoryManager(get, set);
+      hm.redo();
+    },
+
+    beginBatch: (label) => {
+      const hm = getHistoryManager(get, set);
+      hm.beginBatch(label);
+    },
+
+    endBatch: () => {
+      const hm = getHistoryManager(get, set);
+      hm.endBatch();
+    },
+
+    clearHistory: () => {
+      const hm = getHistoryManager(get, set);
+      hm.clear();
+    },
+  };
+});
